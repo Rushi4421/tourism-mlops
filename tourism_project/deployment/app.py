@@ -1,98 +1,160 @@
-import os
+from pathlib import Path
 
 import joblib
 import pandas as pd
 import streamlit as st
-from huggingface_hub import hf_hub_download
 
-st.set_page_config(page_title="Wellness Package Predictor", layout="centered")
+st.set_page_config(
+    page_title="Wellness Tourism Purchase Predictor",
+    page_icon="🌴",
+    layout="centered",
+)
 
-# the hosting script sets MODEL_REPO as a variable on the Space
-MODEL_REPO = os.getenv("MODEL_REPO", "")
-MODEL_FILE = "best_tourism_model_v1.joblib"
+ROOT = Path(__file__).resolve().parents[1]
+DATA_PATH = ROOT / "data" / "tourism.csv"
+MODEL_PATH = ROOT / "model_building" / "best_tourism_model_v1.joblib"
 
-# column order has to match what the model was trained on
-FEATURES = ["Age", "TypeofContact", "CityTier", "DurationOfPitch", "Occupation", "Gender",
-            "NumberOfPersonVisiting", "NumberOfFollowups", "ProductPitched",
-            "PreferredPropertyStar", "MaritalStatus", "NumberOfTrips", "Passport",
-            "PitchSatisfactionScore", "OwnCar", "NumberOfChildrenVisiting",
-            "Designation", "MonthlyIncome"]
-
+FEATURES = [
+    "Age", "TypeofContact", "CityTier", "Occupation", "Gender",
+    "NumberOfPersonVisiting", "PreferredPropertyStar", "MaritalStatus",
+    "NumberOfTrips", "Passport", "OwnCar", "NumberOfChildrenVisiting",
+    "Designation", "MonthlyIncome",
+]
 
 @st.cache_resource
 def load_model():
-    path = hf_hub_download(repo_id=MODEL_REPO, filename=MODEL_FILE, repo_type="model")
-    return joblib.load(path)
+    return joblib.load(MODEL_PATH)
 
+@st.cache_data
+def load_reference_data():
+    return pd.read_csv(DATA_PATH)
 
-st.title("Wellness Tourism Package Predictor")
+st.title("🌴 Wellness Tourism Package Predictor")
 st.write(
-    "Fill in the customer details below and the model will estimate how likely this "
-    "customer is to buy the Wellness Tourism Package. This helps the sales team decide "
-    "who is worth calling first."
+    "Estimate the likelihood that a customer will purchase a wellness "
+    "tourism package using information available before the sales pitch."
 )
 
-if not MODEL_REPO:
-    st.error("MODEL_REPO is not set for this Space, so the model can't be loaded.")
+try:
+    model = load_model()
+    reference = load_reference_data()
+except Exception as exc:
+    st.error(f"Could not load the model or reference data: {exc}")
     st.stop()
 
-st.subheader("Customer details")
-c1, c2 = st.columns(2)
-with c1:
-    age = st.number_input("Age", min_value=18, max_value=80, value=35)
-    gender = st.selectbox("Gender", ["Male", "Female"])
-    marital = st.selectbox("Marital status", ["Single", "Married", "Divorced", "Unmarried"])
-    occupation = st.selectbox("Occupation", ["Salaried", "Small Business", "Large Business", "Free Lancer"])
-    designation = st.selectbox("Designation", ["Executive", "Manager", "Senior Manager", "AVP", "VP"])
-with c2:
-    income = st.number_input("Monthly income", min_value=1000, max_value=150000, value=22000, step=500)
-    city_tier = st.selectbox("City tier", [1, 2, 3])
-    passport = st.selectbox("Holds a valid passport?", ["No", "Yes"])
-    own_car = st.selectbox("Owns a car?", ["No", "Yes"])
-    contact = st.selectbox("Type of contact", ["Self Enquiry", "Company Invited"])
+def choices(column):
+    values = reference[column].dropna().unique().tolist()
+    return sorted(values, key=lambda x: str(x))
 
-st.subheader("Trip preferences")
-c3, c4 = st.columns(2)
-with c3:
-    persons = st.number_input("People visiting", min_value=1, max_value=10, value=3)
-    children = st.number_input("Children under 5 visiting", min_value=0, max_value=5, value=1)
-with c4:
-    star = st.selectbox("Preferred property star", [3, 4, 5])
-    trips = st.number_input("Trips per year", min_value=1, max_value=30, value=3)
+def numeric_choices(column):
+    values = sorted(reference[column].dropna().unique().tolist())
+    return values
 
-st.subheader("Sales pitch")
-c5, c6 = st.columns(2)
-with c5:
-    product = st.selectbox("Product pitched", ["Basic", "Standard", "Deluxe", "Super Deluxe", "King"])
-    followups = st.number_input("Number of follow-ups", min_value=0, max_value=10, value=4)
-with c6:
-    duration = st.number_input("Pitch duration (minutes)", min_value=1, max_value=150, value=15)
-    satisfaction = st.selectbox("Pitch satisfaction score", [1, 2, 3, 4, 5], index=2)
+with st.form("customer_details"):
+    st.subheader("Customer information")
 
-threshold = st.slider("Decision threshold", 0.10, 0.90, 0.50, 0.05,
-                      help="Lower it if you would rather call more people and miss fewer buyers.")
+    col1, col2 = st.columns(2)
 
-if st.button("Predict"):
-    row = pd.DataFrame([{
-        "Age": age, "TypeofContact": contact, "CityTier": city_tier,
-        "DurationOfPitch": duration, "Occupation": occupation, "Gender": gender,
-        "NumberOfPersonVisiting": persons, "NumberOfFollowups": followups,
-        "ProductPitched": product, "PreferredPropertyStar": star,
-        "MaritalStatus": marital, "NumberOfTrips": trips,
-        "Passport": 1 if passport == "Yes" else 0,
-        "PitchSatisfactionScore": satisfaction,
-        "OwnCar": 1 if own_car == "Yes" else 0,
-        "NumberOfChildrenVisiting": children, "Designation": designation,
-        "MonthlyIncome": income,
-    }])[FEATURES]
+    with col1:
+        age = st.number_input(
+            "Age",
+            min_value=int(reference["Age"].min()),
+            max_value=int(reference["Age"].max()),
+            value=int(reference["Age"].median()),
+        )
+        contact = st.selectbox("Type of contact", choices("TypeofContact"))
+        city_tier = st.selectbox("City tier", numeric_choices("CityTier"))
+        occupation = st.selectbox("Occupation", choices("Occupation"))
+        gender = st.selectbox("Gender", choices("Gender"))
+        visitors = st.selectbox(
+            "Number of persons visiting",
+            numeric_choices("NumberOfPersonVisiting"),
+        )
+        property_star = st.selectbox(
+            "Preferred property rating (stars)",
+            numeric_choices("PreferredPropertyStar"),
+        )
 
-    model = load_model()
-    prob = float(model.predict_proba(row)[0, 1])
+    with col2:
+        marital_status = st.selectbox(
+            "Marital status", choices("MaritalStatus")
+        )
+        trips = st.selectbox(
+            "Number of trips per year", numeric_choices("NumberOfTrips")
+        )
+        passport = st.selectbox(
+            "Has a passport?", numeric_choices("Passport")
+        )
+        own_car = st.selectbox(
+            "Owns a car?", numeric_choices("OwnCar")
+        )
+        children = st.selectbox(
+            "Number of children visiting",
+            numeric_choices("NumberOfChildrenVisiting"),
+        )
+        designation = st.selectbox(
+            "Designation", choices("Designation")
+        )
+        monthly_income = st.number_input(
+            "Monthly income",
+            min_value=float(reference["MonthlyIncome"].min()),
+            max_value=float(reference["MonthlyIncome"].max()),
+            value=float(reference["MonthlyIncome"].median()),
+            step=1000.0,
+        )
 
-    st.subheader("Result")
-    st.progress(min(max(prob, 0.0), 1.0))
-    st.write(f"Estimated probability of purchase: **{prob:.1%}**")
-    if prob >= threshold:
-        st.success("Likely to buy the package. Worth prioritising for a call.")
-    else:
-        st.warning("Unlikely to buy the package at the current threshold.")
+    submitted = st.form_submit_button(
+        "Predict purchase likelihood",
+        use_container_width=True,
+    )
+
+if submitted:
+    customer = pd.DataFrame([{
+        "Age": age,
+        "TypeofContact": contact,
+        "CityTier": city_tier,
+        "Occupation": occupation,
+        "Gender": gender,
+        "NumberOfPersonVisiting": visitors,
+        "PreferredPropertyStar": property_star,
+        "MaritalStatus": marital_status,
+        "NumberOfTrips": trips,
+        "Passport": passport,
+        "OwnCar": own_car,
+        "NumberOfChildrenVisiting": children,
+        "Designation": designation,
+        "MonthlyIncome": monthly_income,
+    }], columns=FEATURES)
+
+    try:
+        prediction = int(model.predict(customer)[0])
+        probability = float(model.predict_proba(customer)[0][1])
+
+        st.divider()
+        st.subheader("Prediction result")
+        st.metric("Estimated purchase probability", f"{probability:.1%}")
+
+        if prediction == 1:
+            st.success("The model predicts that this customer is likely to purchase.")
+        else:
+            st.info("The model predicts that this customer is unlikely to purchase.")
+
+        st.caption(
+            "Prediction uses a 0.50 classification threshold. "
+            "This is a model estimate, not a guarantee of customer behaviour."
+        )
+    except Exception as exc:
+        st.error(f"Prediction failed: {exc}")
+
+with st.expander("About this model"):
+    st.write(
+        "The selected model is a Random Forest pipeline. It was selected "
+        "using the highest mean cross-validation F1 score among six "
+        "candidate algorithms."
+    )
+    st.write("The model uses 14 pre-contact customer features.")
+    st.write(
+        "Pitch-stage fields such as pitch duration, follow-ups, "
+        "product pitched and pitch satisfaction are excluded to avoid "
+        "using information unavailable at the intended prediction time."
+    )

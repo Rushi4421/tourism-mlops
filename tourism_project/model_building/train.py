@@ -1,17 +1,26 @@
 import os
+import json
 import joblib
 import mlflow
 import mlflow.sklearn
 import pandas as pd
 import xgboost as xgb
-from mlflow.tracking import MlflowClient
-from huggingface_hub import HfApi, hf_hub_download
+
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import (AdaBoostClassifier, BaggingClassifier,
-                              GradientBoostingClassifier, RandomForestClassifier)
+from sklearn.ensemble import (
+    AdaBoostClassifier,
+    BaggingClassifier,
+    GradientBoostingClassifier,
+    RandomForestClassifier,
+)
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import (accuracy_score, f1_score, precision_score,
-                             recall_score, roc_auc_score)
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
@@ -19,155 +28,265 @@ from sklearn.tree import DecisionTreeClassifier
 
 RANDOM_STATE = 42
 THRESHOLD = 0.5
-MODEL_FILE = "best_tourism_model_v1.joblib"
-LOCAL_MODEL_PATH = f"tourism_project/model_building/{MODEL_FILE}"
 
-token = os.getenv("HF_TOKEN")
-api = HfApi(token=token)
-hf_user = api.whoami()["name"]
-DATASET_REPO = f"{hf_user}/tourism-package-data"
-MODEL_REPO = f"{hf_user}/tourism-package-model"
+DATA_DIR = "tourism_project/data"
+MODEL_DIR = "tourism_project/model_building"
+MODEL_FILE = os.path.join(MODEL_DIR, "best_tourism_model_v1.joblib")
 
-# ---------------------------------------------------------------- data
-def load_csv(name):
-    path = hf_hub_download(repo_id=DATASET_REPO, filename=name, repo_type="dataset", token=token)
-    return pd.read_csv(path)
+NUMERIC_COLS = [
+    "Age", "CityTier", "NumberOfPersonVisiting",
+    "PreferredPropertyStar", "NumberOfTrips", "Passport",
+    "OwnCar", "NumberOfChildrenVisiting", "MonthlyIncome",
+]
 
-Xtrain, Xtest = load_csv("Xtrain.csv"), load_csv("Xtest.csv")
-ytrain, ytest = load_csv("ytrain.csv")["ProdTaken"], load_csv("ytest.csv")["ProdTaken"]
-print("train:", Xtrain.shape, "test:", Xtest.shape)
+CATEGORICAL_COLS = [
+    "TypeofContact", "Occupation", "Gender",
+    "MaritalStatus", "Designation",
+]
 
-numeric_cols = ["Age", "CityTier", "DurationOfPitch", "NumberOfPersonVisiting",
-                "NumberOfFollowups", "PreferredPropertyStar", "NumberOfTrips", "Passport",
-                "PitchSatisfactionScore", "OwnCar", "NumberOfChildrenVisiting", "MonthlyIncome"]
-categorical_cols = ["TypeofContact", "Occupation", "Gender", "ProductPitched",
-                    "MaritalStatus", "Designation"]
+def load_data():
+    Xtrain = pd.read_csv(os.path.join(DATA_DIR, "Xtrain.csv"))
+    Xtest = pd.read_csv(os.path.join(DATA_DIR, "Xtest.csv"))
+    ytrain = pd.read_csv(os.path.join(DATA_DIR, "ytrain.csv"))["ProdTaken"]
+    ytest = pd.read_csv(os.path.join(DATA_DIR, "ytest.csv"))["ProdTaken"]
+    return Xtrain, Xtest, ytrain, ytest
 
-# the preprocessing lives inside the pipeline so the saved model accepts raw rows
-preprocessor = ColumnTransformer([
-    ("num", Pipeline([("imputer", SimpleImputer(strategy="median")),
-                      ("scaler", StandardScaler())]), numeric_cols),
-    ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")),
-                      ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))]),
-     categorical_cols),
-])
-
-# purchase rate is only ~19%, so use class weights where the model supports it
-pos_weight = (ytrain == 0).sum() / (ytrain == 1).sum()
-
-candidates = {
-    "Decision Tree": (
-        DecisionTreeClassifier(class_weight="balanced", random_state=RANDOM_STATE),
-        {"model__max_depth": [4, 6, 8, 12, None],
-         "model__min_samples_leaf": [1, 5, 10]},
-    ),
-    "Bagging": (
-        BaggingClassifier(random_state=RANDOM_STATE),
-        {"model__n_estimators": [50, 100],
-         "model__max_samples": [0.7, 1.0],
-         "model__max_features": [0.7, 1.0]},
-    ),
-    "Random Forest": (
-        RandomForestClassifier(class_weight="balanced", random_state=RANDOM_STATE),
-        {"model__n_estimators": [100, 200],
-         "model__max_depth": [10, 20, None],
-         "model__min_samples_leaf": [1, 2]},
-    ),
-    "AdaBoost": (
-        AdaBoostClassifier(random_state=RANDOM_STATE),
-        {"model__n_estimators": [50, 100, 200],
-         "model__learning_rate": [0.1, 0.5, 1.0]},
-    ),
-    "Gradient Boosting": (
-        GradientBoostingClassifier(random_state=RANDOM_STATE),
-        {"model__n_estimators": [100, 200],
-         "model__learning_rate": [0.05, 0.1],
-         "model__max_depth": [3, 5]},
-    ),
-    "XGBoost": (
-        xgb.XGBClassifier(scale_pos_weight=pos_weight, eval_metric="logloss",
-                          n_jobs=1, random_state=RANDOM_STATE),
-        {"model__n_estimators": [100, 200, 300],
-         "model__max_depth": [3, 5, 7],
-         "model__learning_rate": [0.05, 0.1]},
-    ),
-}
-
-def score(model, X, y):
-    proba = model.predict_proba(X)[:, 1]
-    pred = (proba >= THRESHOLD).astype(int)
+def evaluate(model, X, y):
+    probabilities = model.predict_proba(X)[:, 1]
+    predictions = (probabilities >= THRESHOLD).astype(int)
     return {
-        "accuracy": accuracy_score(y, pred),
-        "precision": precision_score(y, pred, zero_division=0),
-        "recall": recall_score(y, pred),
-        "f1": f1_score(y, pred),
-        "roc_auc": roc_auc_score(y, proba),
+        "accuracy": accuracy_score(y, predictions),
+        "precision": precision_score(y, predictions, zero_division=0),
+        "recall": recall_score(y, predictions, zero_division=0),
+        "f1": f1_score(y, predictions, zero_division=0),
+        "roc_auc": roc_auc_score(y, probabilities),
     }
 
-# ---------------------------------------------------------------- mlflow
-tracking_uri = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
-mlflow.set_tracking_uri(tracking_uri)
-mlflow.set_experiment("tourism-wellness-package")
-print("MLflow tracking uri:", tracking_uri)
+def main():
+    os.makedirs(MODEL_DIR, exist_ok=True)
 
-cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
-results, fitted, run_ids = [], {}, {}
+    Xtrain, Xtest, ytrain, ytest = load_data()
 
-for name, (estimator, grid) in candidates.items():
-    print(f"\n--- tuning {name}")
-    pipe = Pipeline([("prep", preprocessor), ("model", estimator)])
-    search = GridSearchCV(pipe, grid, scoring="f1", cv=cv, n_jobs=-1)
+    print("Training data:", Xtrain.shape)
+    print("Testing data:", Xtest.shape)
+    print("Training purchase rate:", round(ytrain.mean(), 3))
 
-    with mlflow.start_run(run_name=name) as parent:
-        search.fit(Xtrain, ytrain)
+    preprocessor = ColumnTransformer([
+        (
+            "numeric",
+            Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler()),
+            ]),
+            NUMERIC_COLS,
+        ),
+        (
+            "categorical",
+            Pipeline([
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore")),
+            ]),
+            CATEGORICAL_COLS,
+        ),
+    ])
 
-        # one child run per hyperparameter combination that was tried
-        cvres = search.cv_results_
-        for i, params in enumerate(cvres["params"]):
-            with mlflow.start_run(run_name=f"{name} | trial {i}", nested=True):
-                mlflow.log_params({k.replace("model__", ""): v for k, v in params.items()})
-                mlflow.log_metric("cv_f1_mean", cvres["mean_test_score"][i])
-                mlflow.log_metric("cv_f1_std", cvres["std_test_score"][i])
+    pos_weight = (ytrain == 0).sum() / (ytrain == 1).sum()
 
-        best = search.best_estimator_
-        train_m, test_m = score(best, Xtrain, ytrain), score(best, Xtest, ytest)
+    # Six algorithms with compact hyperparameter searches.
+    candidates = {
+        "Decision Tree": (
+            DecisionTreeClassifier(
+                class_weight="balanced", random_state=RANDOM_STATE
+            ),
+            {
+                "model__max_depth": [4, 8, None],
+                "model__min_samples_leaf": [2, 5],
+            },
+        ),
+        "Bagging": (
+            BaggingClassifier(random_state=RANDOM_STATE, n_jobs=1),
+            {
+                "model__n_estimators": [50, 100],
+                "model__max_samples": [0.8],
+            },
+        ),
+        "Random Forest": (
+            RandomForestClassifier(
+                class_weight="balanced",
+                random_state=RANDOM_STATE,
+                n_jobs=1,
+            ),
+            {
+                "model__n_estimators": [100, 200],
+                "model__max_depth": [10, None],
+                "model__min_samples_leaf": [2],
+            },
+        ),
+        "AdaBoost": (
+            AdaBoostClassifier(random_state=RANDOM_STATE),
+            {
+                "model__n_estimators": [50, 100],
+                "model__learning_rate": [0.1, 0.5],
+            },
+        ),
+        "Gradient Boosting": (
+            GradientBoostingClassifier(random_state=RANDOM_STATE),
+            {
+                "model__n_estimators": [100, 150],
+                "model__learning_rate": [0.05, 0.1],
+            },
+        ),
+        "XGBoost": (
+            xgb.XGBClassifier(
+                scale_pos_weight=pos_weight,
+                eval_metric="logloss",
+                n_jobs=1,
+                random_state=RANDOM_STATE,
+            ),
+            {
+                "model__n_estimators": [100, 200],
+                "model__max_depth": [3, 5],
+                "model__learning_rate": [0.05, 0.1],
+            },
+        ),
+    }
 
-        mlflow.log_params({k.replace("model__", ""): v for k, v in search.best_params_.items()})
-        mlflow.log_metric("cv_f1_best", search.best_score_)
-        mlflow.log_metrics({f"train_{k}": v for k, v in train_m.items()})
-        mlflow.log_metrics({f"test_{k}": v for k, v in test_m.items()})
-        mlflow.set_tag("threshold", THRESHOLD)
-        mlflow.sklearn.log_model(best, name="model", serialization_format="cloudpickle")
+    # Local MLflow tracking; no remote server or account required.
+    tracking_path = os.path.abspath("mlflow.db")
+    mlflow.set_tracking_uri("sqlite:///" + tracking_path)
+    mlflow.set_experiment("tourism-wellness-package")
 
-        fitted[name], run_ids[name] = best, parent.info.run_id
+    cv = StratifiedKFold(
+        n_splits=5, shuffle=True, random_state=RANDOM_STATE
+    )
 
-    row = {"model": name, "cv_f1": search.best_score_}
-    row.update({f"train_{k}": v for k, v in train_m.items()})
-    row.update({f"test_{k}": v for k, v in test_m.items()})
-    row["best_params"] = {k.replace("model__", ""): v for k, v in search.best_params_.items()}
-    results.append(row)
-    print(f"{name}: cv_f1={search.best_score_:.3f} test_f1={test_m['f1']:.3f} "
-          f"test_recall={test_m['recall']:.3f} test_auc={test_m['roc_auc']:.3f}")
+    results = []
+    fitted_models = {}
 
-# ---------------------------------------------------------------- pick the winner
-results_df = pd.DataFrame(results).sort_values("test_f1", ascending=False).reset_index(drop=True)
-results_df.to_csv("tourism_project/model_building/model_comparison.csv", index=False)
-print("\n", results_df[["model", "cv_f1", "test_accuracy", "test_precision",
-                         "test_recall", "test_f1", "test_roc_auc"]].round(3).to_string(index=False))
+    for name, (estimator, parameter_grid) in candidates.items():
+        print(f"\n===== Training {name} =====")
 
-best_name = results_df.loc[0, "model"]
-print("\nbest model:", best_name)
-MlflowClient().set_tag(run_ids[best_name], "selected_for_deployment", "true")
+        pipeline = Pipeline([
+            ("preprocessing", preprocessor),
+            ("model", estimator),
+        ])
 
-joblib.dump(fitted[best_name], LOCAL_MODEL_PATH)
+        search = GridSearchCV(
+            pipeline,
+            parameter_grid,
+            scoring="f1",
+            cv=cv,
+            n_jobs=2,
+            refit=True,
+            verbose=0,
+        )
 
-# ---------------------------------------------------------------- register on the hub
-api.create_repo(repo_id=MODEL_REPO, repo_type="model", private=False, exist_ok=True)
-api.upload_file(
-    path_or_fileobj=LOCAL_MODEL_PATH,
-    path_in_repo=MODEL_FILE,
-    repo_id=MODEL_REPO,
-    repo_type="model",
-    commit_message=f"Upload best model ({best_name})",
-)
-print(f"Model registered at https://huggingface.co/{MODEL_REPO}")
+        with mlflow.start_run(run_name=name):
+            mlflow.log_param("algorithm", name)
+            mlflow.log_param("cv_folds", 5)
+            mlflow.log_param("selection_metric", "cross_validation_f1")
+            mlflow.log_param("decision_threshold", THRESHOLD)
+            mlflow.log_param("feature_count", Xtrain.shape[1])
+            mlflow.log_param("class_weight_strategy", "balanced where supported")
+
+            search.fit(Xtrain, ytrain)
+            best_model = search.best_estimator_
+
+            train_metrics = evaluate(best_model, Xtrain, ytrain)
+            test_metrics = evaluate(best_model, Xtest, ytest)
+
+            mlflow.log_metric("best_cv_f1", search.best_score_)
+            mlflow.log_metrics({
+                "train_" + key: value
+                for key, value in train_metrics.items()
+            })
+            mlflow.log_metrics({
+                "test_" + key: value
+                for key, value in test_metrics.items()
+            })
+            mlflow.log_params({
+                "best_" + key.replace("model__", ""): value
+                for key, value in search.best_params_.items()
+            })
+
+            # Log each hyperparameter trial's CV results.
+            for i, params in enumerate(search.cv_results_["params"]):
+                with mlflow.start_run(
+                    run_name=f"{name}_trial_{i+1}", nested=True
+                ):
+                    mlflow.log_params({
+                        key.replace("model__", ""): value
+                        for key, value in params.items()
+                    })
+                    mlflow.log_metric(
+                        "cv_f1_mean",
+                        search.cv_results_["mean_test_score"][i],
+                    )
+                    mlflow.log_metric(
+                        "cv_f1_std",
+                        search.cv_results_["std_test_score"][i],
+                    )
+
+            mlflow.sklearn.log_model(
+                best_model,
+                name="model",
+                skops_trusted_types=[
+                    "numpy.dtype",
+                    "sklearn.tree._tree.Tree",
+                "xgboost.core.Booster",
+                "xgboost.sklearn.XGBClassifier",
+                ],
+            )
+
+        fitted_models[name] = best_model
+
+        row = {
+            "model": name,
+            "cv_f1": search.best_score_,
+            "best_params": json.dumps(search.best_params_, default=str),
+        }
+        row.update({
+            "train_" + key: value
+            for key, value in train_metrics.items()
+        })
+        row.update({
+            "test_" + key: value
+            for key, value in test_metrics.items()
+        })
+        results.append(row)
+
+        print(
+            f"{name}: CV F1={search.best_score_:.3f}, "
+            f"Test F1={test_metrics['f1']:.3f}, "
+            f"Test Recall={test_metrics['recall']:.3f}, "
+            f"Test AUC={test_metrics['roc_auc']:.3f}"
+        )
+
+    # Select based on cross-validation score, not test performance.
+    results_df = pd.DataFrame(results).sort_values(
+        "cv_f1", ascending=False
+    ).reset_index(drop=True)
+
+    comparison_path = os.path.join(MODEL_DIR, "model_comparison.csv")
+    results_df.to_csv(comparison_path, index=False)
+
+    best_name = results_df.loc[0, "model"]
+    best_model = fitted_models[best_name]
+
+    joblib.dump(best_model, MODEL_FILE)
+
+    print("\n===== MODEL COMPARISON =====")
+    print(results_df[
+        ["model", "cv_f1", "test_accuracy", "test_precision",
+         "test_recall", "test_f1", "test_roc_auc"]
+    ].round(3).to_string(index=False))
+
+    print("\nSelected model:", best_name)
+    print("Selection criterion: highest cross-validation F1")
+    print("Saved model:", MODEL_FILE)
+    print("Saved comparison:", comparison_path)
+    print("MLflow tracking directory:", tracking_path)
+    print("\nTraining completed successfully.")
+
+if __name__ == "__main__":
+    main()
