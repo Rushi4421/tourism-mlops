@@ -109,6 +109,12 @@ jobs:
       - name: Install dependencies
         run: pip install -r tourism_project/requirements.txt
 
+      - name: Download prepared data
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-data
+          path: tourism_project/data
+
       - name: Download trained model
         uses: actions/download-artifact@v4
         with:

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.backup
+mlflow.db
+mlflow.db-shm
+mlflow.db-wal
+mlruns/
+.venv/
+.ipynb_checkpoints/
