@@ -1,77 +1,156 @@
-name: Tourism Project Pipeline
+name: Tourism MLOps Pipeline
 
 on:
   push:
     branches:
-      - main        # runs on every push to main
-  workflow_dispatch:  # lets me trigger it by hand from the Actions tab too
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
 
-  register-dataset:
+  data-preparation:
+    name: Data Preparation
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Dependencies
-        run: pip install -r tourism_project/requirements.txt
-      - name: Upload Dataset to Hugging Face Hub
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python tourism_project/model_building/data_registration.py
+    timeout-minutes: 15
 
-  data-prep:
-    needs: register-dataset
-    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Dependencies
+          cache: pip
+          cache-dependency-path: tourism_project/requirements.txt
+
+      - name: Install dependencies
         run: pip install -r tourism_project/requirements.txt
-      - name: Run Data Preparation
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+      - name: Prepare dataset
         run: python tourism_project/model_building/prep.py
 
+      - name: Upload prepared data
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-data
+          path: |
+            tourism_project/data/Xtrain.csv
+            tourism_project/data/Xtest.csv
+            tourism_project/data/ytrain.csv
+            tourism_project/data/ytest.csv
+          retention-days: 7
+
   model-training:
-    needs: data-prep
+    name: Model Training and MLflow Tracking
+    needs: data-preparation
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Dependencies
+          cache: pip
+          cache-dependency-path: tourism_project/requirements.txt
+
+      - name: Install dependencies
         run: pip install -r tourism_project/requirements.txt
-      - name: Start MLflow Server
-        run: |
-          nohup mlflow ui --host 0.0.0.0 --port 5000 > mlflow_server.log 2>&1 &
-          # wait until the server answers before training starts
-          for i in $(seq 1 30); do
-            curl -s http://localhost:5000/health && break
-            sleep 2
-          done
-      - name: Model Building
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          MLFLOW_TRACKING_URI: http://localhost:5000
+
+      - name: Download prepared data
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-data
+          path: tourism_project/data
+
+      - name: Train and compare models
         run: python tourism_project/model_building/train.py
 
-  deploy-hosting:
-    needs: [model-training, data-prep, register-dataset]
+      - name: Verify model artifact
+        run: |
+          test -f tourism_project/model_building/best_tourism_model_v1.joblib
+          test -f tourism_project/model_building/model_comparison.csv
+          test -f mlflow.db
+          ls -lh tourism_project/model_building/*.joblib
+          cat tourism_project/model_building/model_comparison.csv
+
+      - name: Upload trained model and experiment results
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-model-and-results
+          path: |
+            tourism_project/model_building/best_tourism_model_v1.joblib
+            tourism_project/model_building/model_comparison.csv
+            mlflow.db
+          retention-days: 14
+
+  deployment-validation:
+    name: Deployment Validation
+    needs: model-training
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Dependencies
+
+      - name: Install dependencies
         run: pip install -r tourism_project/requirements.txt
-      - name: Push files to Frontend Hugging Face Space
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python tourism_project/hosting/hosting.py
+
+      - name: Download trained model
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-model-and-results
+          path: .
+
+      - name: Validate model and prediction
+        run: |
+          python -m py_compile tourism_project/deployment/app.py
+          python - <<'PY'
+          import joblib
+          import pandas as pd
+
+          model = joblib.load(
+              "tourism_project/model_building/best_tourism_model_v1.joblib"
+          )
+          X = pd.read_csv("tourism_project/data/Xtest.csv")
+          sample = X.iloc[[0]]
+          prediction = model.predict(sample)
+          probability = model.predict_proba(sample)[0][1]
+
+          print("Model loaded successfully")
+          print("Sample prediction:", int(prediction[0]))
+          print("Purchase probability:", round(float(probability), 4))
+          PY
+
+      - name: Start Streamlit application
+        run: |
+          nohup streamlit run tourism_project/deployment/app.py \
+            --server.address 127.0.0.1 \
+            --server.port 8501 \
+            --server.headless true \
+            > streamlit.log 2>&1 &
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8501/_stcore/health; then
+              echo "Streamlit application is healthy."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          cat streamlit.log
+          echo "Streamlit health check failed."
+          exit 1
